@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ALTRON</title>
+<style>
+ :root{--c:#29e7ff}
+ *{box-sizing:border-box}
+ body{margin:0;height:100vh;overflow:hidden;background:#02060c;color:#cdf6ff;font:13px Consolas,"Nirmala UI",monospace}
+ canvas#core{position:fixed;inset:0;width:100%;height:100%}
+ .panel{position:fixed;width:260px;padding:14px;border:1px solid #29e7ff44;background:#04121fbb;
+   clip-path:polygon(14px 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%,0 14px)}
+ h2{margin:0 0 8px;font-size:11px;letter-spacing:.3em;color:var(--c)}
+ #left{left:20px;top:20px}#right{right:20px;top:20px}
+ #log{height:36vh;overflow-y:auto}#log p{margin:6px 0}.bot{color:var(--c)}
+ video{width:100%;aspect-ratio:4/3;background:#000;transform:scaleX(-1);border:1px solid #29e7ff33}
+ #title{position:fixed;top:22px;left:0;right:0;text-align:center;letter-spacing:.8em;font-size:24px;text-shadow:0 0 18px var(--c);pointer-events:none}
+ #state{position:fixed;bottom:84px;left:0;right:0;text-align:center;letter-spacing:.35em;color:var(--c)}
+ #bar{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);display:flex;gap:8px;width:min(760px,94vw)}
+ input,select,button{font:inherit;background:#04121f;color:inherit;border:1px solid #29e7ff66;padding:11px 14px}
+ input{flex:1;min-width:0}button{cursor:pointer}button.on{background:var(--c);color:#02060c}
+ table{width:100%;border-collapse:collapse}td{padding:2px 0}td+td{text-align:right;opacity:.7}
+ @media(max-width:900px){.panel{display:none}#title{font-size:18px}#bar{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<canvas id="core"></canvas>
+<div id="title">ALTRON</div>
+<div class="panel" id="left"><h2>SYSTEM</h2>
+ <table><tr><td>Clock</td><td id="clock"></td></tr><tr><td>Backend</td><td id="be">...</td></tr>
+ <tr><td>Apps found</td><td id="apps">-</td></tr><tr><td>AI chat</td><td id="ai">-</td></tr></table>
+ <h2 style="margin-top:16px">CONVERSATION</h2><div id="log"></div></div>
+<div class="panel" id="right"><h2>VISION</h2><video id="cam" autoplay muted playsinline></video>
+ <p id="gest">Camera off</p><h2>HAND GESTURES</h2>
+ <table><tr><td>☝ Point up</td><td>Listen</td></tr><tr><td>✋ Open palm</td><td>Play / pause</td></tr>
+ <tr><td>✊ Fist</td><td>Mute</td></tr><tr><td>👍 / 👎</td><td>Volume</td></tr><tr><td>✌ Victory</td><td>Next song</td></tr></table></div>
+<div id="state">STANDBY</div>
+<form id="bar">
+ <select id="lang"><option value="hi-IN">हिंदी</option><option value="en-IN">English</option></select>
+ <input id="text" placeholder="कमांड लिखें / type a command" autocomplete="off">
+ <button>Send</button><button type="button" id="mic">🎙 Mic</button><button type="button" id="camBtn">📷 Camera</button>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+let state = 'STANDBY', level = 0, analyser = null, awakeUntil = 0, speaking = false;
+const setState = s => { state = s; $('state').textContent = s; };
+
+/* ---------- animation: particle sphere + HUD rings ---------- */
+const cv = $('core'), g = cv.getContext('2d');
+let W, H;
+function size(){ const d = devicePixelRatio || 1; W = innerWidth; H = innerHeight; cv.width = W*d; cv.height = H*d; g.setTransform(d,0,0,d,0,0); }
+addEventListener('resize', size); size();
+const N = 900, pts = Array.from({length:N}, (_, i) => {
+  const y = 1 - 2*(i+.5)/N, r = Math.sqrt(1-y*y), a = i*2.399963;
+  return [Math.cos(a)*r, y, Math.sin(a)*r];
+});
+const COLORS = {STANDBY:'41,231,255', LISTENING:'90,255,170', THINKING:'255,190,60', SPEAKING:'255,70,90'};
+const buf = new Uint8Array(256);
+function draw(ms){
+  const t = ms/1000, col = COLORS[state] || COLORS.STANDBY;
+  let target = .08 + .04*Math.sin(t*2);
+  if (analyser){ analyser.getByteFrequencyData(buf); target += buf.reduce((a,b)=>a+b,0)/buf.length/110; }
+  if (speaking) target += .25 + .2*Math.abs(Math.sin(t*11)*Math.sin(t*3.7));
+  level += (target-level)*.2;
+  document.documentElement.style.setProperty('--c', `rgb(${col})`);
+  g.globalCompositeOperation = 'source-over';
+  g.fillStyle = 'rgba(2,6,12,.35)'; g.fillRect(0,0,W,H);
+  g.globalCompositeOperation = 'lighter';
+  const cx = W/2, cy = H/2 - 20, R = Math.min(W*.17, H*.178);
+  const glow = g.createRadialGradient(cx,cy,0,cx,cy,R*(.7+level));
+  glow.addColorStop(0, `rgba(${col},${.16+level*.2})`); glow.addColorStop(1,'rgba(0,0,0,0)');
+  g.fillStyle = glow; g.fillRect(0,0,W,H);
+  const ry = t*.45, sy = Math.sin(ry), cyy = Math.cos(ry);
+  for (let i=0;i<N;i++){
+    const [x,y,z] = pts[i];
+    const wave = 1 + level*.45*Math.sin(y*9 + t*6 + x*5);
+    const X = x*cyy - z*sy, Z = x*sy + z*cyy, p = 1/(1.7 - Z*.6);
+    g.fillStyle = `rgba(${col},${.12 + (Z+1)*.35})`;
+    g.fillRect(cx + X*R*wave*p*1.35, cy + y*R*wave*p*1.35, 2*p+.4, 2*p+.4);
+  }
+  [[1.28,.35,3,2],[1.44,-.22,1,5],[1.6,.12,8,3],[1.75,-.5,1,1]].forEach(([k,speed,w,n],i)=>{
+    g.strokeStyle = `rgba(${col},${i==2?.25:.6})`; g.lineWidth = w;
+    for (let j=0;j<n;j++){ const a = t*speed + j*6.283/n; g.beginPath(); g.arc(cx,cy,R*k,a,a+4.2/n); g.stroke(); }
+  });
+  g.lineWidth = 2;
+  for (let i=0;i<120;i++){
+    const a = i/120*6.283, len = 4 + level*38*Math.abs(Math.sin(i*.7 + t*8));
+    g.strokeStyle = `rgba(${col},.5)`; g.beginPath();
+    g.moveTo(cx+Math.cos(a)*R*1.86, cy+Math.sin(a)*R*1.86);
+    g.lineTo(cx+Math.cos(a)*(R*1.86+len), cy+Math.sin(a)*(R*1.86+len)); g.stroke();
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+/* ---------- commands and speech ---------- */
+function log(cls, text){ const p = document.createElement('p'); p.className = cls; p.textContent = text; $('log').appendChild(p); $('log').scrollTop = 1e9; }
+const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json','X-Altron':'1'}, body:JSON.stringify(body)}).then(r => r.json());
+
+function speak(text){
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = /[ऀ-ॿ]/.test(text) ? 'hi-IN' : 'en-IN';
+  const v = speechSynthesis.getVoices().find(v => v.lang === u.lang); if (v) u.voice = v;
+  u.pitch = .8;
+  speaking = true; setState('SPEAKING'); stopRec();
+  u.onend = u.onerror = () => { speaking = false; setState(micOn?'LISTENING':'STANDBY'); startRec(); };
+  speechSynthesis.speak(u);
+}
+async function send(text){
+  log('you', '› ' + text); setState('THINKING');
+  try { const d = await post('/command', {text, lang:$('lang').value}); log('bot', d.reply); speak(d.reply); }
+  catch { log('bot','Backend offline'); setState('STANDBY'); }
+}
+$('bar').addEventListener('submit', e => { e.preventDefault(); const t = $('text').value.trim(); $('text').value=''; if (t) send(t); });
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const WAKE = /(altron|ultron|al ?tron|अल्ट्रॉन|अल्ट्रोन|अल्ट्रान|ऑल्ट्रॉन)/i;
+let rec = null, micOn = false;
+function startRec(){
+  if (!micOn || rec || speaking) return;
+  const r = rec = new SR(); r.lang = $('lang').value; r.continuous = true;
+  r.onresult = e => {
+    const heard = e.results[e.results.length-1][0].transcript.trim();
+    const m = heard.match(WAKE);
+    let cmd = m ? heard.slice(m.index + m[0].length).replace(/^[\s,.]+/,'') : (Date.now() < awakeUntil ? heard : null);
+    if (cmd === null) return;
+    if (!cmd){ awakeUntil = Date.now()+8000; speak($('lang').value==='hi-IN' ? 'जी, बोलिए' : 'Yes?'); return; }
+    awakeUntil = 0; send(cmd);
+  };
+  r.onerror = e => { if (e.error==='not-allowed'){ micOn=false; $('mic').classList.remove('on'); log('bot','Mic permission blocked'); } };
+  r.onend = () => { if (rec === r){ rec = null; setTimeout(startRec, 300); } };
+  r.start();
+}
+function stopRec(){ if (rec){ const r = rec; rec = null; r.abort(); } }
+$('mic').onclick = async () => {
+  if (!SR) return log('bot','Use Chrome or Edge for voice.');
+  micOn = !micOn; $('mic').classList.toggle('on', micOn);
+  if (micOn){
+    if (!analyser) try {
+      const ac = new AudioContext(), s = await navigator.mediaDevices.getUserMedia({audio:true});
+      analyser = ac.createAnalyser(); analyser.fftSize = 512; ac.createMediaStreamSource(s).connect(analyser);
+    } catch {}
+    setState('LISTENING'); startRec();
+  } else { stopRec(); setState('STANDBY'); }
+};
+$('lang').onchange = () => { stopRec(); startRec(); };
+
+/* ---------- camera + hand gestures (processed on your computer) ---------- */
+const ACTIONS = {Open_Palm:'playpause', Closed_Fist:'mute', Thumb_Up:'volup', Thumb_Down:'voldown', Victory:'next', Pointing_Up:'listen'};
+let stream = null, recognizer = null, held = '', since = 0, fired = false, lastRun = 0;
+$('camBtn').onclick = async () => {
+  if (stream){ stream.getTracks().forEach(t=>t.stop()); stream = null; $('camBtn').classList.remove('on'); $('gest').textContent='Camera off'; return; }
+  try {
+    $('gest').textContent = 'Loading vision...';
+    if (!recognizer){
+      const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+      const v = await import(base + '/vision_bundle.mjs');
+      const files = await v.FilesetResolver.forVisionTasks(base + '/wasm');
+      recognizer = await v.GestureRecognizer.createFromOptions(files, {runningMode:'VIDEO', baseOptions:{modelAssetPath:
+        'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task'}});
+    }
+    stream = await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}});
+    $('cam').srcObject = stream; await $('cam').play(); $('camBtn').classList.add('on'); watch();
+  } catch (e) { $('gest').textContent = 'Camera error: ' + e.message; }
+};
+function watch(){
+  if (!stream) return;
+  const top = recognizer.recognizeForVideo($('cam'), performance.now()).gestures[0]?.[0];
+  const name = top && top.score > .65 && ACTIONS[top.categoryName] ? top.categoryName : '';
+  const now = performance.now();
+  if (name !== held){ held = name; since = now; fired = false; }
+  $('gest').textContent = name ? 'Seeing: ' + name.replace('_',' ') : 'Show your hand';
+  const repeat = name.startsWith('Thumb') && now - lastRun > 1200;
+  if (name && now - since > 700 && (!fired || repeat)){
+    fired = true; lastRun = now;
+    if (ACTIONS[name] === 'listen'){ if (!micOn) $('mic').click(); awakeUntil = Date.now()+8000; setState('LISTENING'); }
+    else post('/gesture', {action:ACTIONS[name]}).then(() => log('bot','Gesture: ' + name.replace('_',' ')));
+  }
+  setTimeout(watch, 90);
+}
+
+setInterval(() => $('clock').textContent = new Date().toLocaleTimeString('en-IN'), 500);
+fetch('/status').then(r=>r.json()).then(s => { $('be').textContent='Online'; $('apps').textContent=s.apps; $('ai').textContent=s.ai?'On':'Off (no key)'; })
+ .catch(() => $('be').textContent='Offline');
+</script>
+</body>
+</html>
